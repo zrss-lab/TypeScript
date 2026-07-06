@@ -1,6 +1,51 @@
 import axios from 'axios';
 import * as cheerio from 'cheerio';
 import Database from 'better-sqlite3';
+import https from 'https';
+import puppeteer from 'puppeteer';
+
+async function fetchWithPuppeteer(url: string): Promise<string> {
+  console.log(`  🧭 启动浏览器...`);
+  
+  const browser = await puppeteer.launch({
+    headless: true,
+    executablePath:'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--ignore-certificate-errors',
+      '--disable-web-security',
+      '--disable-gpu'
+    ]
+  });
+  
+  try {
+    const page = await browser.newPage();
+    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+    await page.setViewport({ width: 1920, height: 1080 });
+    
+    console.log(`  🧭 正在加载: ${url}`);
+    
+    await page.goto(url, { 
+      waitUntil: 'networkidle2',
+      timeout: 60000 
+    });
+    
+    const html = await page.content();
+    await browser.close();
+    console.log(`  ✅ 页面加载成功 `);
+    return html;
+    
+  } catch (error) {
+    await browser.close();
+    throw error;
+  }
+}
+
+// 在你的 crawlNovel 中使用
+// const html = await fetchWithPuppeteer(url);
+// const $ = cheerio.load(html);
+
 
 // ================= 1. 数据库配置与初始化 =================
 // 使用 SQLite，数据会直接保存在当前目录的 novels.db 文件中
@@ -28,76 +73,107 @@ const insertStmt = db.prepare(`
 interface NovelConfig {
   id: number;
   name: string;
+  firstChapterId: number;  // 新增：起始章节 ID
 }
 
+/**
+ * 抓取单本小说的前 N 页（章节）
+ * @param novel 小说配置 { id, name,firstChapterId }
+ * @param totalPages 要抓取的总页数/章节数（这里是 10）
+ */
 async function crawlNovel(novel: NovelConfig, totalPages: number): Promise<void> {
-  console.log(`🚀 开始抓取小说: ${novel.name} (共 ${totalPages} 页)`);
+  console.log(`🚀 开始抓取小说: ${novel.name} (共 ${totalPages} 页/章)`);
 
+  let successCount = 0;
+  
   for (let page = 1; page <= totalPages; page++) {
-    try {
-      // ⚠️ 注意：请替换为你实际要抓取的目标网站 URL 规则
-      const url = `https://example-novel-site.com/novel/${novel.id}/page/${page}`;
-      
-      console.log(`  ⏳ 正在请求: ${url} ...`);
-      
-      const response = await axios.get(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        },
-        timeout: 10000 // 设置10秒超时，防止卡死
-      });
-
-      // 使用 cheerio 解析 HTML
-      const $ = cheerio.load(response.data);
-      
-      // ⚠️ 注意：请根据目标网站的实际 DOM 结构修改 CSS 选择器
-      const title = $('.chapter-title').text().trim();
-      const content = $('.chapter-content').text().trim();
-
-      if (title || content) {
-        // 将抓取到的数据写入数据库
+    // 最多重试 5 次
+    let retries = 5;
+    let success = false;
+    
+    while (retries > 0 && !success) {
+      try {
+        const chapterId = novel.firstChapterId + page - 1;
+        const url = `https://www.freexs.org/106/${novel.id}/${chapterId}.html`;
+        
+        console.log(`  ⏳ [第 ${page} 页/章] 请求: ${url}`);
+        
+        const response = await fetch(url, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Accept': 'text/html,application/xhtml+xml'
+          }
+        });
+        
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+        }
+        
+        const html = await response.text();
+        const $ = cheerio.load(html);
+        
+        const title = $('h1').first().text().trim() || `第 ${page} 章`;
+        let content = '';
+        $('p').each((index, element) => {
+          const text = $(element).text().trim();
+          if (text.length > 10 && !text.includes('第(')) {
+            content += text + '\n';
+          }
+        });
+        
         insertStmt.run({
           novelName: novel.name,
           pageNumber: page,
-          chapterTitle: title || '无标题',
-          content: content || '无内容'
+          chapterTitle: title,
+          content: content.trim() || '无内容'
         });
-        console.log(`  ✅ [第 ${page} 页] 抓取并入库成功: ${title}`);
-      } else {
-        console.warn(`  ⚠️ [第 ${page} 页] 未匹配到有效内容，可能是页面结构不同或已到底部。`);
+        
+        console.log(`  ✅ [第 ${page} 页/章] 入库成功: ${title.substring(0, 30)}...`);
+        success = true;
+        successCount++;
+        
+      } catch (error: any) {
+        retries--;
+        if (retries > 0) {
+          console.log(`    ⏳ 重试 ${5 - retries}/5...`);
+          await new Promise(resolve => setTimeout(resolve, 5000));
+        } else {
+          console.error(`  ❌ [第 ${page} 页/章] 抓取失败:`, error.message);
+        }
       }
-
-      // 礼貌爬取：每页间隔 1 秒，防止触发目标网站的反爬机制或封禁 IP
-      await new Promise(resolve => setTimeout(resolve, 1000));
-
-    } catch (error: any) {
-      console.error(`  ❌ [第 ${page} 页] 抓取失败:`, error.message);
     }
+    
+    // 每页间隔 5 秒
+    await new Promise(resolve => setTimeout(resolve, 5000));
   }
-  console.log(`🎉 小说《${novel.name}》抓取完毕！\n`);
+  
+  console.log(`🎉 小说《${novel.name}》抓取完毕！成功 ${successCount}/${totalPages} 章\n`);
+  
+  // 每本书之间增加 10 秒休息
+     console.log(`📖 小说《${novel.name}》完成，休息 10 秒...`);
+     await new Promise(resolve => setTimeout(resolve, 10000));
 }
 
 // ================= 3. 主程序入口 =================
 async function main() {
-  // 定义要抓取的 5 本小说
+  // 定义 5 本小说
   const targetNovels: NovelConfig[] = [
-    { id: 1001, name: '第一本测试小说' },
-    { id: 1002, name: '第二本测试小说' },
-    { id: 1003, name: '第三本测试小说' },
-    { id: 1004, name: '第四本测试小说' },
-    { id: 1005, name: '第五本测试小说' },
+    { id: 106545, name: '首辅养成手册',firstChapterId: 144164  },  // 根据你提供的 URL 中的 ID
+    { id: 106546, name: '第二本小说' ,firstChapterId: 163625},    // 替换为实际 ID 和名称
+    { id: 106547, name: '第三本小说' ,firstChapterId: 153626},
+    { id: 106548, name: '第四本小说',firstChapterId: 165544},
+    { id: 106549, name: '第五本小说',firstChapterId: 167435 }
   ];
 
-  console.log('📚 小说爬虫脚本已启动，即将开始批量抓取...\n');
+  console.log('📚 小说爬虫脚本已启动，将抓取 5 本小说，每本 10 页...\n');
 
   for (const novel of targetNovels) {
-    // 每本小说抓取 10 页
+    // 每本小说抓取 10 页/章
     await crawlNovel(novel, 10);
   }
 
-  // 关闭数据库连接
   db.close();
-  console.log('🏁 所有任务完成，数据库连接已关闭。你可以打开 novels.db 查看数据。');
+  console.log('🏁 所有任务完成，数据库连接已关闭。');
 }
 
 // 运行主程序
